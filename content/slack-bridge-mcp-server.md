@@ -3,7 +3,7 @@ title: slack-bridge-mcp-server
 import_path: go.ngs.io/slack-bridge-mcp-server
 repo_url: https://github.com/ngs/slack-bridge-mcp-server
 description: MCP server that bridges a resident Claude CLI session with Slack via Socket Mode - chat with your local agent from your phone
-version: v0.5.0
+version: v0.6.0
 documentation_url: https://pkg.go.dev/go.ngs.io/slack-bridge-mcp-server
 license: MIT
 author: Atsushi Nagase
@@ -180,9 +180,9 @@ the failure is logged once. Losing it must not cost you a message.
 
 `slack_status` answers `"connected": false` until the first tool call that
 needs Slack — `slack_wait`, `slack_post`, `slack_ack`, `slack_ask`,
-`slack_history`, `slack_reactions`, or `slack_progress` when it has to start an
-indicator, whichever comes first — which is the lazy connect working as
-intended rather than a problem. [docs/setup.md](docs/setup.md) covers the rest of the first run.
+`slack_history`, `slack_reactions`, `slack_upload`, `slack_download`, or
+`slack_progress` when it has to start an indicator, whichever comes first —
+which is the lazy connect working as intended rather than a problem. [docs/setup.md](docs/setup.md) covers the rest of the first run.
 
 ## Tools
 
@@ -190,6 +190,7 @@ intended rather than a problem. [docs/setup.md](docs/setup.md) covers the rest o
 |---|---|---|
 | `slack_wait` | `timeout_seconds` (optional, default 300, clamped to 5–1500) | `{"messages": [{"ts", "thread_ts"?, "user", "text", "channel", "files"?}…], "timed_out": false}`, oldest first, plus `reactions` when any emoji arrived: `[{"ts", "channel", "user", "user_name", "reaction", "added", "event_ts"}…]`, plus `reactions_dropped: true` when some were lost. On timeout, `{"messages": [], "timed_out": true}`. |
 | `slack_post` | `text` (required), `thread_ts`, `channel` (optional) | `{"ts", "channel"}` — where the message landed |
+| `slack_download` | `url` (a `url_private`) or `file_id` — exactly one — and `dir` (optional, an existing directory; default a new one under the system temporary directory) | `{"path", "name", "size", "mimetype"?}` — the absolute path of the saved file. Only `files.slack.com` URLs, at most 50 MB. Needs the `files:read` scope; see [Attachments](#attachments). |
 | `slack_upload` | `path` (required), `channel`, `thread_ts`, `initial_comment`, `filename`, `title` (all optional) | `{"file_id", "title"?, "channel"}` — the shared file and where it went. Needs the `files:write` scope; see [Sending files](#sending-files). |
 | `slack_ack` | `ts` (required), `emoji` (optional, default `eyes`), `channel` (optional) | Confirmation. Receipt is marked automatically, so this is for a deliberate signal beyond it. |
 | `slack_ask` | `question` (required), `options` (required, 2–10), `timeout_seconds`, `thread_ts`, `channel` and `interrupt_on_message` (optional, default true) | `{"choice_index", "choice_label", "ts", "timed_out": false}`. On timeout, `{"choice_index": -1, "timed_out": true}`. When a message ends the question instead of a click, `{"choice_index": -1, "interrupted": true}`. Every settled outcome also carries `messages`: whatever the owner said while the question was up, delivered as `slack_wait` would have. |
@@ -293,6 +294,7 @@ file alone.
   "text": "why is this red?",
   "files": [
     {
+      "id": "F0FILEID",
       "name": "image.png",
       "mimetype": "image/png",
       "size": 88731,
@@ -303,23 +305,43 @@ file alone.
 }
 ```
 
-The bridge transports metadata, not bytes: it does not download anything, and
-nothing is written to disk. `url_private` is where the file actually is, and it
-is not a public link — fetching it takes the bot token in an `Authorization`
-header and the `files:read` scope:
+The message carries metadata, not bytes. `url_private` is where the file
+actually is, and it is not a public link — fetching it takes the bot token and
+the `files:read` scope. `slack_download` does that inside the server and hands
+the session a local path instead:
 
-```sh
-curl -H "Authorization: Bearer $SLACK_BOT_TOKEN" -o image.png \
-  "https://files.slack.com/files-pri/T0TEAM-F0FILEID/image.png"
+```json
+{"url": "https://files.slack.com/files-pri/T0TEAM-F0FILEID/image.png"}
 ```
+
+```json
+{
+  "path": "/tmp/slack-download-1234567890/image.png",
+  "name": "image.png",
+  "size": 88731,
+  "mimetype": "image/png"
+}
+```
+
+The agent then opens that path with its own file-reading tool. The token never
+leaves the server: it is not in the result, not in any log, and the request that
+carries it goes only to `files.slack.com` — any other host is refused before a
+request is made, and a redirect away from it is not followed. Pass `file_id` (the
+`id` on each entry of `files`) instead of `url` and the server looks the file up
+with `files.info` first. `dir` names an existing directory to save into; left
+out, each download gets a new directory under the system temporary directory.
+The file keeps its own name, with path separators, control characters and
+anything Windows refuses taken out, and a name already taken gets a `-1`, `-2`
+suffix rather than replacing what is there. Files over 50 MB are refused.
 
 `files:read` is optional, and only the download needs it. Slack returns the file
 metadata on the message whether or not the app has the scope, so delivery, the
-names, the sizes and the links all work without it; what changes is that the
-`curl` above answers with a Slack login page instead of the file. Add the scope
-under **OAuth & Permissions** and reinstall the app if you want the session to
-be able to open what you send it. `permalink` opens the file in Slack and needs
-no token at all, which makes it the thing to quote back at you.
+names, the sizes and the links all work without it; what changes is that Slack
+answers the download with a login page instead of the file. `slack_download`
+recognises that page, saves nothing, and fails with an error naming the scope.
+Add it under **OAuth & Permissions** and reinstall the app if you want the
+session to be able to open what you send it. `permalink` opens the file in Slack
+and needs no token at all, which makes it the thing to quote back at you.
 
 `slack_history` reports the same `files` on any message that has them, so an
 attachment somebody else posted is visible when you ask the agent to read the
@@ -582,7 +604,7 @@ the session with `/attend`.
 ## Manual smoke test
 
 With the binary built, this drives the MCP handshake by hand and should list
-the nine tools. It needs no Slack credentials: listing the tools calls none of
+the ten tools. It needs no Slack credentials: listing the tools calls none of
 them, and it is the calls that connect.
 
 ```sh
@@ -623,9 +645,10 @@ signed in on. Treat access to the channel as equivalent to terminal access on
 the machine running the session, and set that session's tool permissions
 accordingly.
 
-Attachments are relayed as metadata and nothing more. The bridge never fetches
-a file, so a link that arrives is a link the session decided to follow, with
-the same care any other external content deserves.
+Attachments are relayed as metadata. The bridge fetches a file only when the
+session calls `slack_download`, and then only from `files.slack.com`, so the bot
+token is never sent anywhere else and never handed to the session. What the
+download saves is external content, and deserves the same care as any other.
 
 Tokens are read from the environment and are never logged or written to the
 state file.
